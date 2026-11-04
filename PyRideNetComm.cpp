@@ -1977,7 +1977,11 @@ inline bool PyRideNetComm::isNonExclusiveCommand(PyRideExtendedCommand cmd) {
 #pragma mark timer implementation
 #endif
 long PyRideNetComm::addTimer(float initialTime, long repeats, float interval) {
-  if (initialTime <= 0.0 || repeats < 0 || interval <= 0.0) {
+  // repeats == -1 is the documented "infinite" sentinel (see the addTimer
+  // docstring and TimerObj::remainCount, which checkTimers/processTimer
+  // handle as a never-lapsing repeating timer). Only values below -1 are
+  // invalid.
+  if (initialTime <= 0.0 || repeats < -1 || interval <= 0.0) {
     return -1; // invalid. no timer is created.
   }
 
