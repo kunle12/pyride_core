@@ -57,6 +57,16 @@
     {"dispatchVideoTo", (PyCFunction)PyModule_DispatchVideoData,
      METH_VARARGS | METH_KEYWORDS,
      "Send image data from a video object to a specific remote host."},
+    {"stopVideoStream", (PyCFunction)PyModule_StopVideoStream,
+     METH_VARARGS | METH_KEYWORDS,
+     "Stop image data streaming from a video object to all remote hosts."},
+    {"listVideoStreamDestinations",
+     (PyCFunction)PyModule_ListVideoDestinations,
+     METH_VARARGS | METH_KEYWORDS,
+     "List the remote hosts that a video object is currently sending to."},
+    {"refreshVideoLease", (PyCFunction)PyModule_RefreshVideoLease,
+     METH_VARARGS | METH_KEYWORDS,
+     "Refresh an existing video destination lease without recreating it."},
     {"dispatchAudioTo", (PyCFunction)PyModule_DispatchAudioData,
      METH_VARARGS | METH_KEYWORDS,
      "Send image data from audio object to a specific remote host."},
@@ -622,9 +632,35 @@ static PyObject *PyModule_ActiveVideoObjects(PyObject *self) {
 }
 
 static const char *kDispatchVideoKWlist[] = {"devidx", "host", "port",
-                                             "todispatch", NULL};
+                                             "todispatch", "lease", NULL};
 static const char *kDispatchAudioKWlist[] = {"host", "port", "todispatch",
                                              NULL};
+
+// Resolve a video destination host (name first, then numeric IPv4).
+static bool resolveVideoHost(const char *hostname, struct sockaddr_in &cAddr) {
+  unsigned long saddr = 0;
+  struct hostent *hostInfo = gethostbyname(hostname);
+
+  memset(&cAddr, 0, sizeof(cAddr));
+  cAddr.sin_family = AF_INET;
+  if (hostInfo) {
+    memcpy((char *)&cAddr.sin_addr, hostInfo->h_addr, hostInfo->h_length);
+    return true;
+  }
+#ifdef WIN32
+  saddr = inet_addr(hostname);
+  if (saddr == INADDR_NONE) {
+    return false;
+  }
+  cAddr.sin_addr.s_addr = saddr;
+#else
+  if (inet_pton(AF_INET, hostname, &saddr) != 1) {
+    return false;
+  }
+  cAddr.sin_addr.s_addr = (in_addr_t)saddr;
+#endif
+  return true;
+}
 
 static PyObject *PyModule_DispatchVideoData(PyObject *self, PyObject *args,
                                             PyObject *keywds) {
@@ -633,10 +669,12 @@ static PyObject *PyModule_DispatchVideoData(PyObject *self, PyObject *args,
   char *hostname = NULL;
   int port = 0;
   PyObject *isYesObj = NULL;
+  int lease_seconds = 0;
 
-  if (!PyArg_ParseTupleAndKeywords(args, keywds, "isiO",
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "isiO|i",
                                    (char **)kDispatchVideoKWlist, &devid,
-                                   &hostname, &port, &isYesObj) ||
+                                   &hostname, &port, &isYesObj,
+                                   &lease_seconds) ||
       !PyBool_Check(isYesObj)) { // PyArg_ParseTuple will set the error status.
     PyErr_Format(PyExc_ValueError,
                  "Py%s.dispatchVideoTo: invalid keyworded input parameters.",
@@ -652,32 +690,12 @@ static PyObject *PyModule_DispatchVideoData(PyObject *self, PyObject *args,
     return NULL;
   }
 
-  unsigned long saddr = 0;
-  struct hostent *hostInfo = gethostbyname(hostname); // try resolve name first
-  if (!hostInfo) {
-#ifdef WIN32
-    saddr = inet_addr(host);
-    if (saddr == INADDR_NONE) {
-#else
-    if (inet_pton(AF_INET, hostname, &saddr) != 1) {
-#endif
-      PyErr_Format(PyExc_ValueError,
-                   "Py%s.dispatchVideoTo: unable to resove host %s.",
-                   PYRIDE_ROBOT_MODEL, hostname);
-      return NULL;
-    }
-  }
-
   struct sockaddr_in cAddr;
-  cAddr.sin_family = AF_INET;
-  if (hostInfo) {
-    memcpy((char *)&cAddr.sin_addr, hostInfo->h_addr, hostInfo->h_length);
-  } else {
-#ifdef WIN32
-    cAddr.sin_addr.s_addr = saddr;
-#else
-    cAddr.sin_addr.s_addr = (in_addr_t)saddr;
-#endif
+  if (!resolveVideoHost(hostname, cAddr)) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.dispatchVideoTo: unable to resolve host %s.",
+                 PYRIDE_ROBOT_MODEL, hostname);
+    return NULL;
   }
 
   if (port < 20000 || port > 55000) {
@@ -688,8 +706,27 @@ static PyObject *PyModule_DispatchVideoData(PyObject *self, PyObject *args,
     return NULL;
   }
 
+  if (lease_seconds < 0) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.dispatchVideoTo: lease must be zero or a positive "
+                 "number of seconds.",
+                 PYRIDE_ROBOT_MODEL);
+    return NULL;
+  }
+  if (lease_seconds > 3600) {
+    lease_seconds = 3600;
+  }
+
   if (ServerDataProcessor::instance()->dispatchVideoDataTo(
-          devid, cAddr, (short)port, PyObject_IsTrue(isYesObj))) {
+          devid, cAddr, (short)port, PyObject_IsTrue(isYesObj),
+          lease_seconds)) {
+    // Return the resolved destination so the caller can stop/renew exactly
+    // the address PyRIDE registered (a configured hostname may resolve
+    // differently on the two hosts).
+    char hostbuf[INET_ADDRSTRLEN] = {0};
+    if (inet_ntop(AF_INET, &cAddr.sin_addr, hostbuf, sizeof(hostbuf))) {
+      return PyUnicode_FromFormat("%s:%d", hostbuf, static_cast<int>(port));
+    }
     Py_RETURN_NONE;
   } else {
     PyErr_Format(
@@ -699,6 +736,179 @@ static PyObject *PyModule_DispatchVideoData(PyObject *self, PyObject *args,
         hostname);
     return NULL;
   }
+}
+
+/*! \typedef refreshVideoLease( devidx, host, port, lease )
+ *  \memberof ROBOT_MODEL_DOXYGEN.
+ *  \brief Refresh an existing video destination lease.
+ *
+ *  Atomic heartbeat operation: it never creates a destination. Returns True
+ *  when the (devidx, host, port) destination was registered and its lease was
+ *  extended, False when it is gone (force-stopped or expired). A console uses
+ *  this while it is watching so a force stop cannot be undone by a heartbeat.
+ *  \param int devidx. Index of the video object.
+ *  \param str host. Destination host (as registered).
+ *  \param int port. Destination UDP port.
+ *  \param int lease. Lease length in seconds.
+ *  \return bool.
+ */
+static const char *kRefreshVideoKWlist[] = {"devidx", "host", "port", "lease",
+                                            NULL};
+
+static PyObject *PyModule_RefreshVideoLease(PyObject *self, PyObject *args,
+                                            PyObject *keywds) {
+  (void)self;
+  int devid = -1;
+  char *hostname = NULL;
+  int port = 0;
+  int lease_seconds = 0;
+
+  if (!PyArg_ParseTupleAndKeywords(
+          args, keywds, "isii",
+          const_cast<char **>(kRefreshVideoKWlist), &devid, &hostname, &port,
+          &lease_seconds)) {
+    // PyArg_ParseTuple will set the error status.
+    return NULL;
+  }
+
+  if (devid < 0) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.refreshVideoLease: selected device index must be a "
+                 "non-negative number.",
+                 PYRIDE_ROBOT_MODEL);
+    return NULL;
+  }
+  if (port < 20000 || port > 55000) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.refreshVideoLease: remote host port must be greater "
+                 "than 20000.",
+                 PYRIDE_ROBOT_MODEL);
+    return NULL;
+  }
+  if (lease_seconds <= 0) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.refreshVideoLease: lease must be a positive number of "
+                 "seconds.",
+                 PYRIDE_ROBOT_MODEL);
+    return NULL;
+  }
+  if (lease_seconds > 3600) {
+    lease_seconds = 3600;
+  }
+
+  struct sockaddr_in cAddr;
+  if (!resolveVideoHost(hostname, cAddr)) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.refreshVideoLease: unable to resolve host %s.",
+                 PYRIDE_ROBOT_MODEL, hostname);
+    return NULL;
+  }
+
+  if (ServerDataProcessor::instance()->refreshVideoLease(
+          devid, cAddr, (short)port, lease_seconds)) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+}
+
+/*! \typedef stopVideoStream( devidx )
+ *  \memberof ROBOT_MODEL_DOXYGEN.
+ *  \brief Stop streaming a video object to every remote host.
+ *
+ *  Unlike dispatchVideoTo(..., todispatch=False), which removes one specific
+ *  destination, this tears down every RTP destination registered for the
+ *  device and the underlying image subscription. It is the console's Force
+ *  stop: normal Stop is per-destination so another viewer keeps its stream.
+ *  \param int devidx. Index of the video object.
+ *  \return None
+ */
+static const char *kStopVideoKWlist[] = {"devidx", NULL};
+
+static PyObject *PyModule_StopVideoStream(PyObject *self, PyObject *args,
+                                          PyObject *keywds) {
+  (void)self;
+  int devid = -1;
+
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i",
+                                   const_cast<char **>(kStopVideoKWlist),
+                                   &devid)) {
+    // PyArg_ParseTuple will set the error status.
+    return NULL;
+  }
+
+  if (devid < 0) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.stopVideoStream: selected device index must be a "
+                 "non-negative number.",
+                 PYRIDE_ROBOT_MODEL);
+    return NULL;
+  }
+
+  if (ServerDataProcessor::instance()->stopAllVideoData(devid)) {
+    Py_RETURN_NONE;
+  }
+  PyErr_Format(PyExc_SystemError,
+               "Py%s.stopVideoStream: stopping video data on device %d failed.",
+               PYRIDE_ROBOT_MODEL, devid);
+  return NULL;
+}
+
+/*! \typedef listVideoStreamDestinations( devidx )
+ *  \memberof ROBOT_MODEL_DOXYGEN.
+ *  \brief List the remote hosts a video object is currently streaming to.
+ *
+ *  Returns one "host:port" string per registered RTP destination. An empty
+ *  list means the image subscription is stopped (or no client is watching).
+ *  Use it to diagnose a stream that keeps running after Stop: a non-empty
+ *  list names the destination that is keeping it alive.
+ *  \param int devidx. Index of the video object.
+ *  \return list of destination strings.
+ */
+static const char *kListVideoDestinationsKWlist[] = {"devidx", NULL};
+
+static PyObject *PyModule_ListVideoDestinations(PyObject *self, PyObject *args,
+                                                PyObject *keywds) {
+  (void)self;
+  int devid = -1;
+
+  if (!PyArg_ParseTupleAndKeywords(
+          args, keywds, "i",
+          const_cast<char **>(kListVideoDestinationsKWlist), &devid)) {
+    // PyArg_ParseTuple will set the error status.
+    return NULL;
+  }
+
+  if (devid < 0) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.listVideoStreamDestinations: selected device index "
+                 "must be a non-negative number.",
+                 PYRIDE_ROBOT_MODEL);
+    return NULL;
+  }
+
+  std::vector<std::string> destinations;
+  if (!ServerDataProcessor::instance()->listVideoDestinations(devid,
+                                                              destinations)) {
+    PyErr_Format(PyExc_ValueError,
+                 "Py%s.listVideoStreamDestinations: video device index %d is "
+                 "out of range.",
+                 PYRIDE_ROBOT_MODEL, devid);
+    return NULL;
+  }
+
+  PyObject *destList = PyList_New(static_cast<Py_ssize_t>(destinations.size()));
+  if (!destList) {
+    return NULL;
+  }
+  for (size_t i = 0; i < destinations.size(); ++i) {
+    PyObject *item = PyUnicode_FromString(destinations[i].c_str());
+    if (!item) {
+      Py_DECREF(destList);
+      return NULL;
+    }
+    PyList_SET_ITEM(destList, static_cast<Py_ssize_t>(i), item);
+  }
+  return destList;
 }
 
 static PyObject *PyModule_DispatchAudioData(PyObject *self, PyObject *args,

@@ -14,7 +14,10 @@
 
 #include <ccrtp/rtp.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -131,9 +134,31 @@ public:
   using DeviceController::stop;
 
   virtual bool start(struct sockaddr_in &cAddr,
-                     unsigned short cDataPort = PYRIDE_VIDEO_STREAM_BASE_PORT);
+                     unsigned short cDataPort = PYRIDE_VIDEO_STREAM_BASE_PORT,
+                     int lease_seconds = 0);
   virtual bool stop(struct sockaddr_in &cAddr,
                     unsigned short cDataPort = PYRIDE_VIDEO_STREAM_BASE_PORT);
+
+  // Stop streaming to every registered RTP destination for this device and
+  // tear down the image subscription. Unlike stop(), this does not need the
+  // original host:port. Exposed as PyRIDE.stopVideoStream() for an explicit
+  // force-stop; a normal console Stop removes only its own destination.
+  bool stopAll();
+
+  // Remove destinations whose console lease has expired (a console that
+  // crashed or lost the network). Destinations registered without a lease
+  // (legacy clients) are never reaped. Called from the PyRIDE server timer.
+  void reapExpiredLeases();
+
+  // Refresh the lease of an already-registered destination without creating
+  // it. Returns false when the destination is gone (force stop or expiry), so
+  // a console heartbeat cannot resurrect a stopped stream.
+  bool refreshLease(struct sockaddr_in &cAddr, unsigned short cDataPort,
+                    int lease_seconds);
+
+  // Describe the RTP destinations still registered for this device
+  // ("host:port"). Empty once the device has stopped streaming.
+  std::vector<std::string> activeDestinations() const;
 
   virtual bool setCameraParameter(int pid, int value) {
     (void)pid;
@@ -191,7 +216,18 @@ private:
   // them here makes start/stop idempotent: a console restart that re-issues
   // the same host:port must not create a duplicate destination (and thereby
   // leave the image subscription alive after the first stop).
-  std::set<std::pair<uint32_t, uint16_t>> destinations_;
+  //
+  // A destination may carry a lease: the dev console refreshes it while it
+  // is watching, and reapExpiredLeases() drops it when the console dies.
+  // Legacy clients register without a lease and are never reaped.
+  struct DestinationLease {
+    bool hasLease = false;
+    std::chrono::steady_clock::time_point expiresAt;
+  };
+  std::map<std::pair<uint32_t, uint16_t>, DestinationLease> destinations_;
+  // start/stop/stopAll/reap all mutate destinations_ from different threads
+  // (the Python console thread and the server timer thread).
+  mutable std::mutex destinationsMutex_;
 
   bool YUV422ToRGB24(unsigned char *dstData, int dstDataSize,
                      const unsigned char *srcData, const int srcDataSize);

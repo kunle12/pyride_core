@@ -16,7 +16,8 @@ ServerDataProcessor *ServerDataProcessor::instance() {
 }
 
 ServerDataProcessor::ServerDataProcessor()
-    : RobotDataHandler(), pNetComm_(NULL) {
+    : RobotDataHandler(), pNetComm_(NULL), activeVideoObjs_(NULL),
+      activeAudioObjs_(NULL) {
   defaultRobotInfo_.pose.x = 0.0;
   defaultRobotInfo_.pose.y = 0.0;
   defaultRobotInfo_.pose.theta = 0.0;
@@ -248,14 +249,71 @@ int ServerDataProcessor::activeVideoObjectList(
 
 bool ServerDataProcessor::dispatchVideoDataTo(int vidObjID,
                                               struct sockaddr_in &cAddr,
-                                              short port, bool todispath) {
+                                              short port, bool todispath,
+                                              int lease_seconds) {
+  if (!activeVideoObjs_) {
+    return false;
+  }
   int vsize = activeVideoObjs_->size();
 
   if (vidObjID < 0 || vidObjID >= vsize) {
     return false;
   }
   VideoDevice *device = activeVideoObjs_->at(vidObjID);
-  return todispath ? device->start(cAddr, port) : device->stop(cAddr, port);
+  return todispath ? device->start(cAddr, port, lease_seconds)
+                   : device->stop(cAddr, port);
+}
+
+bool ServerDataProcessor::stopAllVideoData(int vidObjID) {
+  if (!activeVideoObjs_) {
+    return false;
+  }
+  int vsize = activeVideoObjs_->size();
+
+  if (vidObjID < 0 || vidObjID >= vsize) {
+    return false;
+  }
+  return activeVideoObjs_->at(vidObjID)->stopAll();
+}
+
+bool ServerDataProcessor::refreshVideoLease(int vidObjID,
+                                            struct sockaddr_in &cAddr,
+                                            short port, int lease_seconds) {
+  if (!activeVideoObjs_) {
+    return false;
+  }
+  int vsize = activeVideoObjs_->size();
+
+  if (vidObjID < 0 || vidObjID >= vsize) {
+    return false;
+  }
+  return activeVideoObjs_->at(vidObjID)->refreshLease(cAddr, port,
+                                                      lease_seconds);
+}
+
+void ServerDataProcessor::reapExpiredVideoLeases() {
+  if (!activeVideoObjs_) {
+    return;
+  }
+  for (VideoDevice *device : *activeVideoObjs_) {
+    if (device) {
+      device->reapExpiredLeases();
+    }
+  }
+}
+
+bool ServerDataProcessor::listVideoDestinations(
+    int vidObjID, std::vector<std::string> &destinations) {
+  if (!activeVideoObjs_) {
+    return false;
+  }
+  int vsize = activeVideoObjs_->size();
+
+  if (vidObjID < 0 || vidObjID >= vsize) {
+    return false;
+  }
+  destinations = activeVideoObjs_->at(vidObjID)->activeDestinations();
+  return true;
 }
 
 bool ServerDataProcessor::dispatchAudioDataTo(struct sockaddr_in &cAddr,

@@ -5,6 +5,7 @@
 //  Created by Xun Wang on 14/02/13.
 //
 //
+#include <arpa/inet.h>
 #include <pwd.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -30,6 +31,18 @@ static inline unsigned char clamp(int pixel) {
     return 0;
 
   return pixel;
+}
+
+// Human-readable form of an RTP destination key (network-order address and
+// host-order data port), for the start/stop diagnostics.
+static std::string rtpDestinationString(uint32_t sAddr, unsigned short port) {
+  struct in_addr addr;
+  addr.s_addr = sAddr;
+  char host[INET_ADDRSTRLEN] = {0};
+  if (!inet_ntop(AF_INET, &addr, host, sizeof(host))) {
+    return std::string("<invalid>") + ":" + std::to_string(port);
+  }
+  return std::string(host) + ":" + std::to_string(port);
 }
 
 DeviceController::DeviceController() {
@@ -347,6 +360,7 @@ void VideoDevice::setJpegQuality(int quality) {
 }
 
 void VideoDevice::resetDestinations() {
+  std::lock_guard<std::mutex> lock(destinationsMutex_);
   destinations_.clear();
   clientNo_ = 0;
 }
@@ -406,7 +420,8 @@ void VideoDevice::configureImageProcessing() {
   jpeg_set_quality(&cinfo_, jpegQuality_, TRUE);
 }
 
-bool VideoDevice::start(struct sockaddr_in &cAddr, unsigned short cDataPort) {
+bool VideoDevice::start(struct sockaddr_in &cAddr, unsigned short cDataPort,
+                        int lease_seconds) {
   if (!isInitialised_)
     return false;
 
@@ -414,10 +429,30 @@ bool VideoDevice::start(struct sockaddr_in &cAddr, unsigned short cDataPort) {
       static_cast<uint32_t>(cAddr.sin_addr.s_addr),
       static_cast<uint16_t>(cDataPort));
 
+  std::lock_guard<std::mutex> lock(destinationsMutex_);
+
+  const auto now = std::chrono::steady_clock::now();
+
   // A console restart often re-issues start for the same host:port. Do not
   // register a duplicate destination: duplicate entries keep clientNo_ > 1,
-  // so the first stop cannot tear the image subscription down.
-  if (destinations_.find(key) != destinations_.end()) {
+  // so the first stop cannot tear the image subscription down. A repeat with
+  // a lease is also the heartbeat that keeps a watched stream alive.
+  auto existing = destinations_.find(key);
+  if (existing != destinations_.end()) {
+    if (lease_seconds > 0) {
+      existing->second.hasLease = true;
+      existing->second.expiresAt = now + std::chrono::seconds(lease_seconds);
+    }
+    if (!isStreaming_) {
+      // Defensive: a previous initWorkerThread() failure can leave the
+      // destination registered without a subscription. Retry it instead of
+      // reporting a stream that will never produce frames.
+      isStreaming_ = true;
+      if (!this->initWorkerThread()) {
+        isStreaming_ = false;
+        return false;
+      }
+    }
     return true;
   }
 
@@ -425,8 +460,18 @@ bool VideoDevice::start(struct sockaddr_in &cAddr, unsigned short cDataPort) {
                                       cDataPort)) {
     return false;
   }
-  destinations_.insert(key);
+  DestinationLease lease;
+  if (lease_seconds > 0) {
+    lease.hasLease = true;
+    lease.expiresAt = now + std::chrono::seconds(lease_seconds);
+  }
+  destinations_.emplace(key, lease);
   clientNo_ = static_cast<int>(destinations_.size());
+  INFO_MSG("Video device %s: RTP destination %s registered (%d client(s), "
+           "lease %s).\n",
+           devInfo_.deviceLabel.c_str(),
+           rtpDestinationString(key.first, cDataPort).c_str(), clientNo_,
+           lease.hasLease ? "yes" : "no");
 
   if (isStreaming_)
     return true;
@@ -439,6 +484,7 @@ bool VideoDevice::start(struct sockaddr_in &cAddr, unsigned short cDataPort) {
     if (streamSession_->forgetDestination(InetHostAddress(cAddr.sin_addr),
                                           cDataPort)) {
       destinations_.erase(key);
+      isStreaming_ = !destinations_.empty();
     } else {
       // The destination is still registered in ccRTP; keep the state in sync
       // so a later stop can retry forgetDestination().
@@ -459,6 +505,8 @@ bool VideoDevice::stop(struct sockaddr_in &cAddr, unsigned short cDataPort) {
       static_cast<uint32_t>(cAddr.sin_addr.s_addr),
       static_cast<uint16_t>(cDataPort));
 
+  std::lock_guard<std::mutex> lock(destinationsMutex_);
+
   // Idempotent stop. This is also the defensive cleanup path: if a previous
   // start left a subscription behind while isStreaming_ was cleared, remove
   // it now rather than leaving a DDS reader alive.
@@ -473,6 +521,11 @@ bool VideoDevice::stop(struct sockaddr_in &cAddr, unsigned short cDataPort) {
   auto it = destinations_.find(key);
   if (it == destinations_.end()) {
     // Not one of this device's destinations; do not tear down other clients.
+    WARNING_MSG("Video device %s: stop for unregistered RTP destination %s "
+                "ignored (%d other client(s) active).\n",
+                devInfo_.deviceLabel.c_str(),
+                rtpDestinationString(key.first, cDataPort).c_str(),
+                clientNo_);
     return false;
   }
 
@@ -483,11 +536,124 @@ bool VideoDevice::stop(struct sockaddr_in &cAddr, unsigned short cDataPort) {
 
   destinations_.erase(it);
   clientNo_ = static_cast<int>(destinations_.size());
+  INFO_MSG("Video device %s: RTP destination %s removed (%d client(s) left).\n",
+           devInfo_.deviceLabel.c_str(),
+           rtpDestinationString(key.first, cDataPort).c_str(), clientNo_);
   isStreaming_ = !destinations_.empty();
   if (!isStreaming_) {
     this->finiWorkerThread();
   }
   return true;
+}
+
+bool VideoDevice::stopAll() {
+  if (!isInitialised_)
+    return false;
+
+  std::lock_guard<std::mutex> lock(destinationsMutex_);
+
+  // The image subscription is what keeps the camera publisher producing
+  // frames, so tear it down even if ccRTP refuses to forget one of the
+  // destinations. Without the subscription no further frames are pushed.
+  for (const auto &destination : destinations_) {
+    struct in_addr addr;
+    addr.s_addr = destination.first.first;
+    if (!streamSession_->forgetDestination(InetHostAddress(addr),
+                                           destination.first.second)) {
+      WARNING_MSG("Video device %s: unable to remove RTP destination %s from "
+                  "the session; the image subscription is still stopped.\n",
+                  devInfo_.deviceLabel.c_str(),
+                  rtpDestinationString(destination.first.first,
+                                       destination.first.second).c_str());
+    } else {
+      INFO_MSG("Video device %s: RTP destination %s stopped.\n",
+               devInfo_.deviceLabel.c_str(),
+               rtpDestinationString(destination.first.first,
+                                    destination.first.second).c_str());
+    }
+  }
+  destinations_.clear();
+  clientNo_ = 0;
+  isStreaming_ = false;
+  this->finiWorkerThread();
+  return true;
+}
+
+void VideoDevice::reapExpiredLeases() {
+  const auto now = std::chrono::steady_clock::now();
+
+  std::lock_guard<std::mutex> lock(destinationsMutex_);
+  if (destinations_.empty()) {
+    return;
+  }
+
+  bool removedAny = false;
+  for (auto it = destinations_.begin(); it != destinations_.end();) {
+    if (!it->second.hasLease || it->second.expiresAt > now) {
+      ++it;
+      continue;
+    }
+    struct in_addr addr;
+    addr.s_addr = it->first.first;
+    const std::string destination =
+        rtpDestinationString(it->first.first, it->first.second);
+    if (!streamSession_->forgetDestination(InetHostAddress(addr),
+                                           it->first.second)) {
+      WARNING_MSG("Video device %s: lease expired for RTP destination %s but "
+                  "it could not be removed from the session.\n",
+                  devInfo_.deviceLabel.c_str(), destination.c_str());
+    } else {
+      INFO_MSG("Video device %s: lease expired, RTP destination %s removed.\n",
+               devInfo_.deviceLabel.c_str(), destination.c_str());
+    }
+    it = destinations_.erase(it);
+    removedAny = true;
+  }
+
+  if (!removedAny) {
+    return;
+  }
+  clientNo_ = static_cast<int>(destinations_.size());
+  if (destinations_.empty() && isStreaming_) {
+    isStreaming_ = false;
+    INFO_MSG("Video device %s: no streaming client left after lease expiry; "
+             "stopping the image subscription.\n",
+             devInfo_.deviceLabel.c_str());
+    this->finiWorkerThread();
+  }
+}
+
+bool VideoDevice::refreshLease(struct sockaddr_in &cAddr,
+                               unsigned short cDataPort, int lease_seconds) {
+  if (!isInitialised_ || lease_seconds <= 0) {
+    return false;
+  }
+
+  const auto key = std::make_pair(
+      static_cast<uint32_t>(cAddr.sin_addr.s_addr),
+      static_cast<uint16_t>(cDataPort));
+
+  std::lock_guard<std::mutex> lock(destinationsMutex_);
+  auto it = destinations_.find(key);
+  if (it == destinations_.end()) {
+    // Removed by a force stop or an expired lease: do not recreate it.
+    return false;
+  }
+  it->second.hasLease = true;
+  it->second.expiresAt =
+      std::chrono::steady_clock::now() + std::chrono::seconds(lease_seconds);
+  return true;
+}
+
+std::vector<std::string> VideoDevice::activeDestinations() const {
+  std::lock_guard<std::mutex> lock(destinationsMutex_);
+  std::vector<std::string> destinations;
+  destinations.reserve(destinations_.size());
+  for (const auto &destination : destinations_) {
+    destinations.push_back(
+        rtpDestinationString(destination.first.first, destination.first.second));
+  }
+  return destinations;
 }
 
 void VideoDevice::getVideoSettings(VideoSettings &settings) {

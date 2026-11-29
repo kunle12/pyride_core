@@ -78,7 +78,17 @@ public:
 
   int activeVideoObjectList(std::vector<std::string> &namelist);
   bool dispatchVideoDataTo(int vidObjID, struct sockaddr_in &cAddr, short port,
-                           bool todispath);
+                           bool todispath, int lease_seconds = 0);
+  // Stop a device's stream to every registered destination (force stop).
+  bool stopAllVideoData(int vidObjID);
+  // Drop RTP destinations whose console lease has expired.
+  void reapExpiredVideoLeases();
+  // Refresh an existing destination's lease; false when it is gone.
+  bool refreshVideoLease(int vidObjID, struct sockaddr_in &cAddr, short port,
+                         int lease_seconds);
+  // List the RTP destinations ("host:port") still registered for a device.
+  bool listVideoDestinations(int vidObjID,
+                             std::vector<std::string> &destinations);
   bool dispatchAudioDataTo(struct sockaddr_in &cAddr, short port,
                            bool todispath);
   bool setCameraParameter(int vidObjID, int id_idx, int value);
